@@ -15,8 +15,11 @@ error structure synchronously and can fix the call.
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import BeforeValidator
 
 from cin7_meta.utils.cin7_client import get_cin7_client
 from cin7_meta.utils.read_only import method_is_allowed, refusal_message
@@ -26,11 +29,31 @@ from cin7_meta.utils.validator import validate_invocation
 logger = logging.getLogger(__name__)
 
 
+def _parse_json_object(value: Any) -> Any:
+    """Accept a JSON-encoded object where an object is expected.
+
+    Some MCP clients send nested object arguments as JSON text
+    (`'{"Sku": "X"}'`). Decode those; leave everything else for pydantic to
+    validate, so non-object JSON is still rejected as "not a dictionary".
+    """
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value
+        if decoded is None or isinstance(decoded, dict):
+            return decoded
+    return value
+
+
+JsonObject = Annotated[dict[str, Any] | None, BeforeValidator(_parse_json_object)]
+
+
 async def invoke_api_endpoint(
     method: str,
     path: str,
-    query_params: dict[str, Any] | None = None,
-    body: dict[str, Any] | None = None,
+    query_params: JsonObject = None,
+    body: JsonObject = None,
 ) -> dict[str, Any]:
     """Validate, then execute, a Cin7 Core REST API call.
 

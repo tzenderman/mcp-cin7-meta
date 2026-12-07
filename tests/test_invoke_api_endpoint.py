@@ -170,3 +170,90 @@ async def test_missing_rate_limit_header_returns_none(patch_spec, mock_cin7):
     ):
         result = await invoke_api_endpoint(method="GET", path="Product")
     assert result.get("rate_limit_remaining") is None
+
+
+# --- JSON-string arguments ---------------------------------------------------
+# Some MCP clients serialize nested object arguments as JSON text, e.g.
+# query_params='{"Sku": "X"}'. Pydantic rejected these at the tool boundary
+# ("Input should be a valid dictionary") before the tool ever ran. These tests
+# go through the registered MCP tool so that boundary is exercised.
+
+
+async def _call_tool(arguments):
+    from fastmcp import Client
+
+    from cin7_meta.server import create_mcp_server
+
+    async with Client(create_mcp_server()) as client:
+        return await client.call_tool("invoke_api_endpoint", arguments)
+
+
+@pytest.mark.asyncio
+async def test_tool_accepts_query_params_as_json_string(patch_spec, mock_cin7):
+    with patch_spec(MODULE_INVOKE), mock_cin7(
+        MODULE_INVOKE, return_value=(200, {"Products": []}, {})
+    ) as client:
+        result = await _call_tool(
+            {"method": "GET", "path": "Product", "query_params": '{"Page": 1}'}
+        )
+
+    assert result.data["status"] == 200
+    client.invoke.assert_awaited_once()
+    assert client.invoke.await_args.kwargs["query_params"] == {"Page": 1}
+
+
+@pytest.mark.asyncio
+async def test_tool_accepts_body_as_json_string(patch_spec, mock_cin7):
+    with patch_spec(MODULE_INVOKE), mock_cin7(
+        MODULE_INVOKE, return_value=(201, {"ID": "x"}, {})
+    ) as client:
+        result = await _call_tool(
+            {
+                "method": "POST",
+                "path": "Product",
+                "body": '{"SKU": "X", "Name": "Widget"}',
+            }
+        )
+
+    assert result.data["status"] == 201
+    assert client.invoke.await_args.kwargs["body"] == {"SKU": "X", "Name": "Widget"}
+
+
+@pytest.mark.asyncio
+async def test_tool_still_accepts_query_params_as_object(patch_spec, mock_cin7):
+    with patch_spec(MODULE_INVOKE), mock_cin7(
+        MODULE_INVOKE, return_value=(200, {"Products": []}, {})
+    ) as client:
+        result = await _call_tool(
+            {"method": "GET", "path": "Product", "query_params": {"Page": 1}}
+        )
+
+    assert result.data["status"] == 200
+    assert client.invoke.await_args.kwargs["query_params"] == {"Page": 1}
+
+
+@pytest.mark.asyncio
+async def test_tool_rejects_json_string_that_is_not_an_object(patch_spec, mock_cin7):
+    from fastmcp.exceptions import ToolError
+
+    with patch_spec(MODULE_INVOKE), mock_cin7(
+        MODULE_INVOKE, return_value=(200, {}, {})
+    ) as client:
+        with pytest.raises(ToolError):
+            await _call_tool(
+                {"method": "GET", "path": "Product", "query_params": "[1, 2]"}
+            )
+
+    client.invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_schema_still_advertises_objects(monkeypatch, tmp_path):
+    from cin7_meta.server import create_mcp_server
+
+    mcp = create_mcp_server()
+    tool = next(t for t in await mcp.list_tools() if t.name == "invoke_api_endpoint")
+    props = tool.parameters["properties"]
+    for name in ("query_params", "body"):
+        types = {o.get("type") for o in props[name].get("anyOf", [props[name]])}
+        assert "object" in types and "string" not in types, props[name]
